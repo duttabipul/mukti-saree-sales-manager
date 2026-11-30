@@ -813,7 +813,10 @@ function Progress({ step }: { step: number }) {
 export default function App() {
   const [screen, setScreen] = useState<Screen>("dashboard");
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [sales, setSales] = useState(initialSales);
+  const [sales, setSales] = useState<SaleRecord[]>([]);
+  const [salesLoading, setSalesLoading] = useState(true);
+  const [salesError, setSalesError] = useState("");
+  const [salesRefreshKey, setSalesRefreshKey] = useState(0);
   const [duePaymentRecords, setDuePaymentRecords] = useState<DuePaymentRecord[]>([]);
   const [lastDuePayment, setLastDuePayment] = useState<DuePaymentRecord | null>(null);
   const [selectedTransactionId, setSelectedTransactionId] = useState<number | null>(null);
@@ -1052,6 +1055,76 @@ export default function App() {
       authListener.subscription.unsubscribe();
     };
   }, [customersRefreshKey]);
+
+  // Sales list comes from Supabase, not bundled prototype invoices.
+  useEffect(() => {
+    let active = true;
+    let request = 0;
+    const loadSales = async (signedIn: boolean) => {
+      const currentRequest = ++request;
+      if (!signedIn) {
+        setSales([]);
+        setSalesLoading(false);
+        setSalesError("Sign in to view sales.");
+        return;
+      }
+      setSalesLoading(true);
+      setSalesError("");
+      const { data, error } = await supabase.rpc("get_sales_dashboard");
+      if (!active || currentRequest !== request) return;
+      if (error) {
+        console.error("Live sales unavailable:", error);
+        setSales([]);
+        setSalesError("Live sales unavailable. Please check the Sales Dashboard SQL and staff login.");
+      } else {
+        const rows = Array.isArray(data) ? data : [];
+        const mapped: SaleRecord[] = rows.map((row: any, index: number) => {
+          const occurred = new Date(row.sale_date || row.created_at);
+          const dateKey = new Intl.DateTimeFormat("en-CA", {
+            year: "numeric", month: "2-digit", day: "2-digit", timeZone: "Asia/Dhaka",
+          }).format(occurred);
+          const notes = String(row.notes || "");
+          const paymentMethod = notes.match(/Payment method:\s*(Cash|Bank Transfer|bKash|Nagad)/i);
+          const returned = notes.match(/extra returned:\s*([0-9.]+)/i);
+          return {
+            id: index + 1,
+            invoiceId: String(row.invoice_number),
+            date: displayDate(dateKey),
+            customer: String(row.customer_name || "Walk-in customer"),
+            source: row.sale_source === "home" ? "Home Sale" : "Store Sale",
+            items: (Array.isArray(row.items) ? row.items : []).map((item: any, itemIndex: number) => ({
+              id: itemIndex + 1, product: String(item.product_name),
+              quantity: Number(item.quantity), price: Number(item.unit_price),
+            })),
+            total: Number(row.total_amount || 0),
+            paid: Number(row.paid_amount || 0) + Number(returned?.[1] || 0),
+            due: Number(row.due_amount || 0),
+            advanceUsed: Number(row.advance_used || 0),
+            customerAdvance: 0,
+            changeReturned: Number(returned?.[1] || 0),
+            method: (paymentMethod?.[1] || "Cash") as PaymentMethod,
+            employeeId: String(row.employee_code || "OWNER"),
+            employeeName: String(row.employee_name || "Owner / Admin"),
+            time: occurred.toLocaleTimeString("en-US", {
+              timeZone: "Asia/Dhaka", hour: "numeric", minute: "2-digit",
+            }),
+            transactionType: "Sale" as const,
+          };
+        });
+        setSales(mapped);
+      }
+      setSalesLoading(false);
+    };
+    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
+        setTimeout(() => { if (active) void loadSales(Boolean(session)); }, 0);
+      }
+    });
+    void supabase.auth.getSession().then(({data}) => {
+      if (active) void loadSales(Boolean(data.session));
+    });
+    return () => { active = false; request++; listener.subscription.unsubscribe(); };
+  }, [salesRefreshKey]);
 
   useEffect(() => {
     let active = true;
@@ -1364,6 +1437,19 @@ if (openSession) {
   const selectedDirectoryCustomer = dueCustomers.find(
     (entry) => entry.id === selectedDirectoryCustomerId,
   );
+  const todayDateLabel = displayDate(new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(currentTime));
+  const todaySales = sales.filter((sale) => sale.date === todayDateLabel);
+  const todayVisibleSales = visibleSales.filter((sale) => sale.date === todayDateLabel);
+  const todayRevenue = todaySales.reduce((sum, sale) => sum + sale.total, 0);
+  const todayVisibleRevenue = todayVisibleSales.reduce((sum, sale) => sum + sale.total, 0);
+  const todayReceived = todaySales.reduce((sum, sale) => sum + Math.max(sale.paid - sale.changeReturned, 0), 0);
+  const todayVisibleReceived = todayVisibleSales.reduce((sum, sale) => sum + Math.max(sale.paid - sale.changeReturned, 0), 0);
+  const todayStoreSales = todaySales.filter((sale) => sale.source === "Store Sale");
+  const todayHomeSales = todaySales.filter((sale) => sale.source === "Home Sale");
+  const todayVisibleStoreSales = todayVisibleSales.filter((sale) => sale.source === "Store Sale");
+  const todayVisibleHomeSales = todayVisibleSales.filter((sale) => sale.source === "Home Sale");
   const salesRevenue = sales.reduce((sum, sale) => sum + sale.total, 0);
   const moneyReceived =
     sales.reduce((sum, sale) => sum + Math.max(sale.paid - sale.changeReturned, 0), 0) +
@@ -1682,6 +1768,7 @@ if (openSession) {
       ]);
       setInventoryRefreshKey((n) => n + 1);
       setCustomersRefreshKey((n) => n + 1);
+      setSalesRefreshKey((n) => n + 1);
       setScreen("confirmation");
     } catch (err) {
       console.error("Sale request failed:", err);
@@ -2029,9 +2116,9 @@ setScreen("dashboard");
             <section className="hero-card">
               <div className="hero-pattern" />
               <p>Today’s sales</p>
-              <h2>{money(accessMode === "Owner" ? salesRevenue : visibleSalesRevenue)}</h2>
+              <h2>{money(accessMode === "Owner" ? todayRevenue : todayVisibleRevenue)}</h2>
               <span>
-                <b>{money(accessMode === "Owner" ? moneyReceived : visibleMoneyReceived)}</b> money
+                <b>{money(accessMode === "Owner" ? todayReceived : todayVisibleReceived)}</b> money
                 received
               </span>
               <div className="saree-folds">
@@ -2194,6 +2281,9 @@ setScreen("dashboard");
               </div>
             </section>
 
+            {(salesLoading || salesError) && <p role={salesError ? "alert" : "status"} className="stock-entry-error">
+              {salesError || "Loading live sales from Supabase..."}
+            </p>}
             <section className="sales-card">
               <div className="section-heading">
                 <div>
@@ -2210,23 +2300,23 @@ setScreen("dashboard");
                     <b>Store Sales</b>
                     <small>
                       {accessMode === "Owner"
-                        ? storeSalesCount
-                        : visibleSales.filter((sale) => sale.source === "Store Sale").length}{" "}
+                        ? todayStoreSales.length
+                        : todayVisibleStoreSales.length}{" "}
                       invoices
                     </small>
                   </div>
                 </div>
                 <strong>
-                  {money(accessMode === "Owner" ? storeSalesTotal : visibleStoreSales)}
+                  {money(accessMode === "Owner" ? todayStoreSales.reduce((sum, sale) => sum + sale.total, 0) : todayVisibleStoreSales.reduce((sum, sale) => sum + sale.total, 0))}
                 </strong>
               </div>
               <div className="bar">
                 <span
                   style={{
                     width: `${
-                      (accessMode === "Owner" ? salesRevenue : visibleSalesRevenue)
-                        ? ((accessMode === "Owner" ? storeSalesTotal : visibleStoreSales) /
-                            (accessMode === "Owner" ? salesRevenue : visibleSalesRevenue)) *
+                      (accessMode === "Owner" ? todayRevenue : todayVisibleRevenue)
+                        ? ((accessMode === "Owner" ? todayStoreSales.reduce((sum, sale) => sum + sale.total, 0) : todayVisibleStoreSales.reduce((sum, sale) => sum + sale.total, 0)) /
+                            (accessMode === "Owner" ? todayRevenue : todayVisibleRevenue)) *
                           100
                         : 0
                     }%`,
@@ -2242,21 +2332,21 @@ setScreen("dashboard");
                     <b>Home Sales</b>
                     <small>
                       {accessMode === "Owner"
-                        ? homeSalesCount
-                        : visibleSales.filter((sale) => sale.source === "Home Sale").length}{" "}
+                        ? todayHomeSales.length
+                        : todayVisibleHomeSales.length}{" "}
                       invoices
                     </small>
                   </div>
                 </div>
-                <strong>{money(accessMode === "Owner" ? homeSalesTotal : visibleHomeSales)}</strong>
+                <strong>{money(accessMode === "Owner" ? todayHomeSales.reduce((sum, sale) => sum + sale.total, 0) : todayVisibleHomeSales.reduce((sum, sale) => sum + sale.total, 0))}</strong>
               </div>
               <div className="bar secondary">
                 <span
                   style={{
                     width: `${
-                      (accessMode === "Owner" ? salesRevenue : visibleSalesRevenue)
-                        ? ((accessMode === "Owner" ? homeSalesTotal : visibleHomeSales) /
-                            (accessMode === "Owner" ? salesRevenue : visibleSalesRevenue)) *
+                      (accessMode === "Owner" ? todayRevenue : todayVisibleRevenue)
+                        ? ((accessMode === "Owner" ? todayHomeSales.reduce((sum, sale) => sum + sale.total, 0) : todayVisibleHomeSales.reduce((sum, sale) => sum + sale.total, 0)) /
+                            (accessMode === "Owner" ? todayRevenue : todayVisibleRevenue)) *
                           100
                         : 0
                     }%`,
@@ -2273,6 +2363,9 @@ setScreen("dashboard");
                 <button onClick={() => setScreen("transactions")}>View all</button>
               </div>
               <div>
+                {!salesLoading && !salesError && (accessMode === "Owner" ? sales : visibleSales).length === 0 && (
+                  <p>No recorded sales yet.</p>
+                )}
                 {(accessMode === "Owner" ? sales : visibleSales).slice(0, 3).map((sale) => (
                   <button
                     key={sale.id}
