@@ -866,6 +866,8 @@ export default function App() {
   const [excessOption, setExcessOption] = useState<"" | "return" | "advance">("");
   const [advanceToApply, setAdvanceToApply] = useState("");
   const [error, setError] = useState("");
+  const [savingSale, setSavingSale] = useState(false);
+  const saleRequestId = useRef<string | null>(null);
   const [dueCustomers, setDueCustomers] = useState<DueCustomer[]>([]);
   const [customersLoading, setCustomersLoading] = useState(true);
   const [customersError, setCustomersError] = useState("");
@@ -1586,6 +1588,7 @@ if (openSession) {
     setMethod("Cash");
     setExcessOption("");
     setAdvanceToApply("");
+    saleRequestId.current = null;
     setError("");
     setScreen("new-sale");
   };
@@ -1623,168 +1626,69 @@ if (openSession) {
     setScreen("payment");
   };
 
-  const confirmSale = () => {
-    if (excessAmount > 0 && !excessOption) {
-      setError("Choose how to handle the excess amount.");
+  const confirmSale = async () => {
+    if (savingSale || inventoryLoading || inventoryError || customersLoading || customersError) {
+      setError("Customer or inventory data is not ready. Please sign in and reload.");
       return;
     }
-
+    if (!items.length || total <= 0) { setError("Add a product before confirming the sale."); return; }
+    if (excessAmount > 0 && !excessOption) { setError("Choose how to handle the excess amount."); return; }
     const customerRequired = due > 0 || appliedAdvance > 0 || excessOption === "advance";
-    if (customerRequired && !customer.trim()) {
-      setError(
-        excessOption === "advance"
-          ? "Customer name is required to save an advance."
-          : "Customer name is required when there is a due.",
-      );
-      return;
-    }
-
-    const advanceAdded = excessOption === "advance" ? excessAmount : 0;
-    const shouldUpdateAccount = Boolean(customer.trim());
-
-    if (shouldUpdateAccount) {
-      const customerName = customer.trim();
-      const saleDate = displayDate(date);
-      const itemSummary = items.map((item) => `${item.product} × ${item.quantity}`).join(", ");
-      const timestamp = Date.now();
-      const saleHistory: DueEvent[] = [
-        {
-          id: timestamp,
-          type: "Purchase",
-          date: saleDate,
-          detail: `${itemSummary} · ${invoiceId}`,
-          amount: total,
-        },
-      ];
-
-      if (paidAmount > 0) {
-        saleHistory.push({
-          id: timestamp + 1,
-          type: "Payment",
-          date: saleDate,
-          detail: `${method} payment · ${invoiceId}`,
-          amount: paidAmount,
-          method,
-        });
+    if (customerRequired && !customer.trim()) { setError("Customer name required for dues or advances."); return; }
+    const cart = [] as {product_id: string; quantity: number; price: number}[];
+    for (const item of items) {
+      const products = inventoryProducts.filter((entry) => entry.name === item.product);
+      if (products.length !== 1 || typeof products[0].id !== "string") {
+        setError("Product cannot be uniquely matched to database inventory."); return;
       }
-
-      setDueCustomers((current) => {
-        const existingCustomer = current.find(
-          (entry) => entry.name.toLowerCase() === customerName.toLowerCase(),
-        );
-
-        if (existingCustomer) {
-          return current.map((entry) =>
-            entry.id === existingCustomer.id
-              ? (() => {
-                  const currentAdvance = entry.advance ?? 0;
-                  const balanceAfterUse = Math.max(currentAdvance - appliedAdvance, 0);
-                  const nextAdvance = balanceAfterUse + advanceAdded;
-                  const advanceTransactions: AdvanceTransaction[] = [];
-
-                  if (appliedAdvance > 0) {
-                    advanceTransactions.push({
-                      id: timestamp + 2,
-                      date: saleDate,
-                      amountAdded: 0,
-                      amountUsed: appliedAdvance,
-                      source: `Applied to purchase · ${invoiceId}`,
-                      method,
-                      remainingBalance: balanceAfterUse,
-                    });
-                  }
-                  if (advanceAdded > 0) {
-                    advanceTransactions.push({
-                      id: timestamp + 3,
-                      date: saleDate,
-                      amountAdded: advanceAdded,
-                      amountUsed: 0,
-                      source: `Sale overpayment · ${invoiceId}`,
-                      method,
-                      remainingBalance: nextAdvance,
-                    });
-                  }
-
-                  return {
-                    ...entry,
-                    due: entry.due + due,
-                    advance: nextAdvance,
-                    lastPurchase: saleDate,
-                    history: [...saleHistory, ...entry.history],
-                    advanceHistory: [
-                      ...advanceTransactions.reverse(),
-                      ...(entry.advanceHistory ?? []),
-                    ],
-                  };
-                })()
-              : entry,
-          );
-        }
-
-        return [
-          {
-            id: timestamp,
-            name: customerName,
-            phone: "Not provided",
-            due,
-            advance: advanceAdded,
-            lastPurchase: saleDate,
-            history: saleHistory,
-            advanceHistory:
-              advanceAdded > 0
-                ? [
-                    {
-                      id: timestamp + 2,
-                      date: saleDate,
-                      amountAdded: advanceAdded,
-                      amountUsed: 0,
-                      source: `Sale overpayment · ${invoiceId}`,
-                      method,
-                      remainingBalance: advanceAdded,
-                    },
-                  ]
-                : [],
-          },
-          ...current,
-        ];
-      });
+      if (!Number.isInteger(item.quantity) || item.quantity <= 0 ||
+          !Number.isFinite(item.price) || item.price <= 0) {
+        setError("Invalid quantity or price."); return;
+      }
+      cart.push({product_id: String(products[0].id), quantity: item.quantity, price: item.price});
     }
-
-    const transactionId = Date.now();
-    setSales((current) => [
-      {
-        id: transactionId,
-        invoiceId,
-        date: displayDate(date),
-        customer: customer.trim() || "Walk-in customer",
-        source,
-        items: items.map((item) => ({ ...item })),
-        total,
-        paid: paidAmount,
-        due,
-        advanceUsed: appliedAdvance,
-        customerAdvance: advanceAdded,
-        changeReturned: excessOption === "return" ? excessAmount : 0,
-        method,
-        employeeId: currentActor.employeeId,
-        employeeName: currentActor.employeeName,
-        time: formatTime(new Date()),
-        transactionType: "Sale",
-      },
-      ...current,
-    ]);
-    setInventoryProducts((current) =>
-      current.map((product) => {
-        const soldQuantity = items
-          .filter((item) => item.product === product.name)
-          .reduce((sum, item) => sum + item.quantity, 0);
-        return soldQuantity > 0
-          ? { ...product, quantity: Math.max(product.quantity - soldQuantity, 0) }
-          : product;
-      }),
-    );
+    if (!saleRequestId.current) saleRequestId.current = crypto.randomUUID();
+    setSavingSale(true);
     setError("");
-    setScreen("confirmation");
+    try {
+      const {data, error: saveError} = await supabase.rpc("record_inventory_sale", {
+        p_request_id: saleRequestId.current,
+        p_customer_name: customer.trim() || null,
+        p_sale_source: source === "Home Sale" ? "home" : "store",
+        p_paid_amount: paidAmount,
+        p_advance_used: appliedAdvance,
+        p_excess_option: excessAmount > 0 ? excessOption : "none",
+        p_items: cart,
+        p_payment_method: method,
+      });
+      if (saveError || !data?.sale_id || !data?.invoice_number) {
+        console.error("Sale failed:", saveError);
+        setError("Sale was NOT confirmed. " + (saveError?.message || "Database did not return a valid invoice."));
+        return;
+      }
+      const confirmedInvoice = String(data.invoice_number);
+      setInvoiceId(confirmedInvoice);
+      setSales((current) => [
+        {
+          id: Date.now(), invoiceId: confirmedInvoice, date: displayDate(date),
+          customer: customer.trim() || "Walk-in customer", source,
+          items: items.map((item) => ({...item})), total, paid: paidAmount, due,
+          advanceUsed: appliedAdvance,
+          customerAdvance: excessOption === "advance" ? excessAmount : 0,
+          changeReturned: excessOption === "return" ? excessAmount : 0,
+          method, employeeId: currentActor.employeeId, employeeName: currentActor.employeeName,
+          time: formatTime(new Date()), transactionType: "Sale",
+        }, ...current,
+      ]);
+      setInventoryRefreshKey((n) => n + 1);
+      setCustomersRefreshKey((n) => n + 1);
+      setScreen("confirmation");
+    } catch (err) {
+      console.error("Sale request failed:", err);
+      setError("Sale status is unknown. Check the database before retrying; do not create a new invoice.");
+    } finally {
+      setSavingSale(false);
+    }
   };
 
   const openDueCustomer = (id: number | string) => {
@@ -4924,9 +4828,9 @@ setScreen("dashboard");
               <button
                 className="primary-button"
                 onClick={confirmSale}
-                disabled={true}
+                disabled={savingSale || !items.length || inventoryLoading || Boolean(inventoryError)}
               >
-                Confirm sale <Icon name="check" />
+                {savingSale ? "Saving sale..." : "Confirm sale"} <Icon name="check" />
               </button>
             </div>
           </div>
