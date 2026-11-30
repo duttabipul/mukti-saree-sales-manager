@@ -5111,7 +5111,7 @@ setScreen("dashboard");
                     { id: "overview", label: "Overview", icon: "home" as IconName },
                     { id: "new-sale", label: "New Sale", icon: "plus" as IconName },
                     { id: "inventory", label: "Inventory", icon: "box" as IconName },
-                    { id: "stock-entry", label: "Stock Entry", icon: "store" as IconName },
+                    
                     {
                       id: "dues",
                       label: "Customer Dues",
