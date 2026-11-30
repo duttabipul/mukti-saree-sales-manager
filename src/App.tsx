@@ -174,7 +174,7 @@ type AttendanceSession = {
 };
 
 type StockAddition = {
-  id: number;
+  id: number | string;
   date: string;
   quantity: number;
   supplier: string;
@@ -188,7 +188,7 @@ type StockAddition = {
 };
 
 type InventoryProduct = {
-  id: number;
+  id: number | string;
   name: string;
   category: string;
   detail: string;
@@ -877,14 +877,22 @@ export default function App() {
   const [showPaymentForm, setShowPaymentForm] = useState(false);
   const [advanceSearch, setAdvanceSearch] = useState("");
   const [selectedAdvanceCustomerId, setSelectedAdvanceCustomerId] = useState<number | string | null>(null)
-  const [inventoryProducts, setInventoryProducts] = useState(initialStockProducts);
+  // Production inventory comes from Supabase. Never display sample stock as real.
+  const [inventoryProducts, setInventoryProducts] = useState<InventoryProduct[]>([]);
+  const [inventoryLoading, setInventoryLoading] = useState(true);
+  const [inventoryError, setInventoryError] = useState("");
+  const [inventoryRefreshKey, setInventoryRefreshKey] = useState(0);
+  const [savingStock, setSavingStock] = useState(false);
+  const stockRequestId = useRef<string | null>(null);
+  const lastStockPayload = useRef("");
+  const [staffRole, setStaffRole] = useState("");
   const [stockSearch, setStockSearch] = useState("");
   const [stockFilter, setStockFilter] = useState<"All" | "Low Stock">("All");
-  const [selectedStockId, setSelectedStockId] = useState<number | null>(null);
+  const [selectedStockId, setSelectedStockId] = useState<number | string | null>(null);
   const [stockEntryError, setStockEntryError] = useState("");
   const [stockEntry, setStockEntry] = useState<StockEntryForm>({
     mode: "existing",
-    productId: "1",
+    productId: "",
     name: "Jamdani",
     category: "Handwoven",
     quantity: "",
@@ -1044,6 +1052,67 @@ export default function App() {
   }, [customersRefreshKey]);
 
   useEffect(() => {
+    let active = true;
+    let serial = 0;
+    const loadInventory = async (signedIn: boolean) => {
+      const thisCall = ++serial;
+      if (!signedIn) {
+        setInventoryProducts([]);
+        setStaffRole("");
+        setInventoryLoading(false);
+        setInventoryError("Sign in to view inventory.");
+        return;
+      }
+      setInventoryLoading(true);
+      setInventoryError("");
+      const { data: userInfo } = await supabase.auth.getUser();
+      const roleResult = userInfo.user
+        ? await supabase.from("employees").select("role, active").eq("auth_user_id", userInfo.user.id).maybeSingle()
+        : { data: null, error: null };
+      if (!active || thisCall !== serial) return;
+      const role = roleResult.data?.active ? String(roleResult.data.role) : "";
+      setStaffRole(role);
+      const { data, error } = await supabase.rpc("get_inventory_catalog");
+      if (!active || thisCall !== serial) return;
+      if (error) {
+        console.error("Inventory loading failed:", error);
+        setInventoryProducts([]);
+        setInventoryError("Inventory is unavailable. Apply the Step 42 SQL migration and sign in again.");
+      } else {
+        const rows = Array.isArray(data) ? data : [];
+        setInventoryProducts(rows.map((row) => ({
+          id: row.id as string,
+          name: String(row.product_name),
+          category: String(row.category || "Other"),
+          detail: String(row.category || "Other"),
+          quantity: Number(row.quantity),
+          color: "#8B6A61",
+          buyingPrice: Number(row.purchase_price || 0),
+          sellingPrice: Number(row.selling_price),
+          additions: (Array.isArray(row.additions) ? row.additions : []).map((entry: any) => ({
+            id: String(entry.id),
+            date: new Date(entry.date).toLocaleDateString("en-GB", {timeZone:"Asia/Dhaka",day:"2-digit",month:"short",year:"numeric"}),
+            quantity: Number(entry.quantity),
+            supplier: String(entry.supplier || "—"),
+            totalCost: Number(entry.quantity) * Number(entry.purchase_price) + Number(entry.additional_cost || 0),
+            notes: entry.notes || undefined,
+          })),
+        })));
+      }
+      setInventoryLoading(false);
+    };
+    const {data: listener} = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT") {
+        setTimeout(() => { if (active) void loadInventory(Boolean(session)); }, 0);
+      }
+    });
+    void supabase.auth.getSession().then(({data}) => {
+      if (active) void loadInventory(Boolean(data.session));
+    });
+    return () => { active = false; serial++; listener.subscription.unsubscribe(); };
+  }, [inventoryRefreshKey]);
+
+  useEffect(() => {
     const timer = window.setInterval(() => setCurrentTime(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -1195,8 +1264,8 @@ if (openSession) {
     accessMode === "Owner"
       ? { employeeId: "OWNER", employeeName: "Owner / Admin" }
       : { employeeId: currentEmployee.employeeId, employeeName: currentEmployee.name };
-  const canViewStockCosts =
-    accessMode === "Owner" || employeePermissions[currentEmployee.id].stockCosts;
+  // Client-side mode is not proof of authentication or a privileged role.
+  const canViewStockCosts = staffRole === "owner" || staffRole === "admin";
   const visibleSales = sales.filter((sale) => {
     if (accessMode === "Employee") return sale.employeeId === loggedEmployeeId;
     return transactionEmployeeFilter === "All" || sale.employeeId === transactionEmployeeFilter;
@@ -1524,6 +1593,7 @@ if (openSession) {
   const addProduct = (productName = "Jamdani") => {
     const product =
       inventoryProducts.find((entry) => entry.name === productName) ?? inventoryProducts[0];
+    if (!product) { setError("No products in Supabase inventory. Add stock before creating a sale."); return; }
     setItems((current) => [
       ...current,
       {
@@ -1785,17 +1855,19 @@ if (openSession) {
   };
 
   const startStockEntry = () => {
-    const firstProduct = inventoryProducts[0];
+    if (!canViewStockCosts) { setStockEntryError("Owner/admin sign-in required."); return; }
+    const first = inventoryProducts[0];
+    stockRequestId.current = null;
     setStockEntry({
-      mode: "existing",
-      productId: String(firstProduct.id),
-      name: firstProduct.name,
-      category: firstProduct.category,
+      mode: first ? "existing" : "new",
+      productId: first ? String(first.id) : "",
+      name: first?.name ?? "",
+      category: first?.category ?? "",
       quantity: "",
-      buyingPrice: String(firstProduct.buyingPrice),
-      sellingPrice: String(firstProduct.sellingPrice),
+      buyingPrice: first ? String(first.buyingPrice) : "",
+      sellingPrice: first ? String(first.sellingPrice) : "",
       supplier: "",
-      date: "2025-05-24",
+      date: new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Dhaka" }),
       additionalCost: "",
       notes: "",
     });
@@ -1804,12 +1876,11 @@ if (openSession) {
   };
 
   const selectStockProduct = (productId: string) => {
-    const product = inventoryProducts.find((entry) => entry.id === Number(productId));
+    const product = inventoryProducts.find((entry) => String(entry.id) === productId);
     if (!product) return;
+    stockRequestId.current = null;
     setStockEntry((current) => ({
-      ...current,
-      productId,
-      name: product.name,
+      ...current, productId, name: product.name,
       category: product.category,
       buyingPrice: String(product.buyingPrice),
       sellingPrice: String(product.sellingPrice),
@@ -1817,82 +1888,56 @@ if (openSession) {
     setStockEntryError("");
   };
 
-  const saveStockEntry = () => {
-    const quantity = Number(stockEntry.quantity) || 0;
-    const buyingPrice = Number(stockEntry.buyingPrice) || 0;
-    const sellingPrice = Number(stockEntry.sellingPrice) || 0;
-    const productName = stockEntry.name.trim();
-
-    if (
-      quantity <= 0 ||
-      buyingPrice <= 0 ||
-      sellingPrice <= 0 ||
-      !stockEntry.supplier.trim() ||
-      !stockEntry.date ||
-      (stockEntry.mode === "new" && (!productName || !stockEntry.category.trim()))
-    ) {
-      setStockEntryError("Complete all required fields before saving.");
+  const saveStockEntry = async () => {
+    if (savingStock || inventoryLoading || inventoryError) return;
+    if (!canViewStockCosts) { setStockEntryError("Owner/admin sign-in required."); return; }
+    const quantity = Number(stockEntry.quantity);
+    const buyingPrice = Number(stockEntry.buyingPrice);
+    const sellingPrice = Number(stockEntry.sellingPrice);
+    const extra = Number(stockEntry.additionalCost || 0);
+    if (!Number.isInteger(quantity) || quantity <= 0 ||
+        !Number.isFinite(buyingPrice) || buyingPrice <= 0 ||
+        !Number.isFinite(sellingPrice) || sellingPrice <= 0 ||
+        !Number.isFinite(extra) || extra < 0 ||
+        !stockEntry.supplier.trim() || !stockEntry.date ||
+        (stockEntry.mode === "new" && (!stockEntry.name.trim() || !stockEntry.category.trim())) ||
+        (stockEntry.mode === "existing" && !stockEntry.productId)) {
+      setStockEntryError("Complete all required fields with valid amounts.");
       return;
     }
-
-    const timestamp = Date.now();
-    const addition: StockAddition = {
-      id: timestamp,
-      date: displayDate(stockEntry.date),
-      quantity,
-      supplier: stockEntry.supplier.trim(),
-      totalCost: stockPurchaseTotal,
-      notes: stockEntry.notes.trim() || undefined,
-      employeeId: currentActor.employeeId,
-      employeeName: currentActor.employeeName,
-      time: formatTime(new Date()),
-      reference: `STK-${String(timestamp).slice(-6)}`,
-      transactionType: "Stock Entry",
-    };
-
-    if (stockEntry.mode === "existing") {
-      const productId = Number(stockEntry.productId);
-      setInventoryProducts((current) =>
-        current.map((product) =>
-          product.id === productId
-            ? {
-                ...product,
-                quantity: product.quantity + quantity,
-                buyingPrice,
-                sellingPrice,
-                additions: [addition, ...product.additions],
-              }
-            : product,
-        ),
-      );
-    } else {
-      const duplicate = inventoryProducts.find(
-        (product) => product.name.toLowerCase() === productName.toLowerCase(),
-      );
-      if (duplicate) {
-        setStockEntryError("This product already exists. Select it from Existing product.");
-        return;
-      }
-      setInventoryProducts((current) => [
-        ...current,
-        {
-          id: timestamp,
-          name: productName,
-          category: stockEntry.category.trim(),
-          detail: stockEntry.category.trim(),
-          quantity,
-          color: "#8B6A61",
-          buyingPrice,
-          sellingPrice,
-          additions: [addition],
-        },
-      ]);
+    const payloadSignature = JSON.stringify(stockEntry);
+    if (lastStockPayload.current !== payloadSignature) {
+      stockRequestId.current = crypto.randomUUID();
+      lastStockPayload.current = payloadSignature;
     }
-
+    setSavingStock(true);
     setStockEntryError("");
-    setStockFilter("All");
-    setStockSearch("");
-    setScreen("stock");
+    try {
+      const { error: stockError } = await supabase.rpc("save_inventory_stock_entry", {
+        p_request_id: stockRequestId.current,
+        p_inventory_id: stockEntry.mode === "existing" ? stockEntry.productId : null,
+        p_product_name: stockEntry.name.trim(),
+        p_category: stockEntry.category.trim(),
+        p_quantity: quantity,
+        p_purchase_price: buyingPrice,
+        p_selling_price: sellingPrice,
+        p_supplier: stockEntry.supplier.trim(),
+        p_entry_date: stockEntry.date,
+        p_additional_cost: extra,
+        p_notes: stockEntry.notes.trim(),
+      });
+      if (stockError) throw stockError;
+      stockRequestId.current = null;
+      setInventoryRefreshKey((value) => value + 1);
+      setStockSearch("");
+      setStockFilter("All");
+      setScreen("stock");
+    } catch (failure) {
+      console.error("Stock save failed:", failure);
+      setStockEntryError("Stock was not confirmed. Check Supabase and do not repeatedly click Save.");
+    } finally {
+      setSavingStock(false);
+    }
   };
 
   const employeeRemaining = (employee: Employee) =>
@@ -3850,6 +3895,8 @@ setScreen("dashboard");
               onMenu={() => setDrawerOpen(true)}
             />
             <section className="business-content">
+              {inventoryLoading && <p role="status">Loading live Supabase inventory...</p>}
+              {inventoryError && <p role="alert" className="stock-entry-error">{inventoryError}</p>}
               <div className="stock-overview">
                 <div>
                   <span>Total pieces</span>
@@ -3886,7 +3933,7 @@ setScreen("dashboard");
               </div>
               <div className="list-heading stock-list-heading">
                 <span>Products</span>
-                <button className="add-stock-button" onClick={startStockEntry}>
+                <button className="add-stock-button" onClick={startStockEntry} disabled={!canViewStockCosts || inventoryLoading || Boolean(inventoryError)}>
                   <Icon name="plus" size={16} /> Add Stock
                 </button>
               </div>
@@ -3927,8 +3974,8 @@ setScreen("dashboard");
                 {filteredStock.length === 0 && (
                   <div className="empty-state">
                     <Icon name="box" />
-                    <b>No products found</b>
-                    <p>Try changing your search or filter.</p>
+                    <b>{inventoryLoading ? "Loading inventory" : "No products found"}</b>
+                    <p>{inventoryError ? "Sign in or check Supabase." : "Add a real product in Stock Entry (owner/admin), or change the search."}</p>
                   </div>
                 )}
               </div>
@@ -3950,6 +3997,7 @@ setScreen("dashboard");
                   className={stockEntry.mode === "existing" ? "active" : ""}
                   onClick={() => {
                     const firstProduct = inventoryProducts[0];
+                    if (!firstProduct) return;
                     setStockEntry((current) => ({
                       ...current,
                       mode: "existing",
@@ -4167,8 +4215,8 @@ setScreen("dashboard");
               )}
 
               {stockEntryError && <p className="stock-entry-error">{stockEntryError}</p>}
-              <button className="primary-button save-stock-button" onClick={saveStockEntry}>
-                Save Stock Entry <Icon name="check" size={19} />
+              <button className="primary-button save-stock-button" onClick={saveStockEntry} disabled={savingStock || !canViewStockCosts || inventoryLoading || Boolean(inventoryError)}>
+                {savingStock ? "Saving to Supabase..." : "Save Stock Entry"} <Icon name="check" size={19} />
               </button>
             </section>
           </div>
@@ -5038,6 +5086,9 @@ setScreen("dashboard");
 
     <button className="primary-button" onClick={loginEmployee}>
       Employee Login
+    </button>
+    <button className="secondary-button" onClick={() => { setDrawerOpen(false); requestOwnerPassword("owner-mode"); }}>
+      Owner Sign In
     </button>
   </div>
 )}
