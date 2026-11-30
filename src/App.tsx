@@ -1434,7 +1434,7 @@ if (openSession) {
   setPasswordError("");
 
   const { error } = await supabase.auth.signInWithPassword({
-    email: "owner-001@muktisaree.local",
+    email: "muktigolderjp@gmail.com",
     password: ownerPassword,
   });
 
