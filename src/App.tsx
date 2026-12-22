@@ -1022,7 +1022,7 @@ if (advanceLedger.error) {
       }),
       amountAdded: isUsed ? 0 : Math.max(amount, 0),
       amountUsed: isUsed ? Math.abs(amount) : Math.max(-amount, 0),
-      source: event.transaction_type.replaceAll("_", " "),
+      source: event.transaction_type.replace(/_/g, " "),
       method: (
   (event.notes ?? "").match(
     /^Advance received via (Cash|Bank Transfer|bKash|Nagad)$/
@@ -1349,8 +1349,8 @@ if (openSession) {
   const totalCustomerDue = dueCustomers.reduce((sum, entry) => sum + entry.due, 0);
   const totalCustomerAdvance = dueCustomers.reduce((sum, entry) => sum + (entry.advance ?? 0), 0);
   const advanceCustomers = dueCustomers.filter((entry) => (entry.advance ?? 0) > 0);
-  const filteredAdvanceCustomers = advanceCustomers.filter((entry) =>
-    `${entry.name} ${entry.phone}`.toLowerCase().includes(advanceSearch.toLowerCase()),
+  const filteredAdvanceCustomers = (advanceSearch.trim() ? dueCustomers : advanceCustomers).filter((entry) =>
+    `${entry.name} ${entry.phone}`.toLowerCase().includes(advanceSearch.trim().toLowerCase()),
   );
   const selectedAdvanceCustomer = dueCustomers.find(
     (entry) => entry.id === selectedAdvanceCustomerId,
@@ -1721,7 +1721,7 @@ if (openSession) {
     const saleDate = new Date().toISOString().slice(0, 10);
     setDate(saleDate);
     setInvoiceId(
-      `INV-${saleDate.slice(2).replaceAll("-", "")}-${String(sales.length + 1).padStart(3, "0")}`,
+      `INV-${saleDate.slice(2).replace(/-/g, "")}-${String(sales.length + 1).padStart(3, "0")}`,
     );
     setCustomer("");
     setSource("Store Sale");
@@ -1995,9 +1995,11 @@ if (openSession) {
     !selectedAdvanceCustomerId ||
     !Number.isFinite(amount) ||
     amount <= 0 ||
+    amount > 9999999999.99 ||
+    !/^\d+(?:\.\d{1,2})?$/.test(advanceAmount.trim()) ||
     !advancePaymentMethod
   ) {
-    setAdvanceError("Enter a valid amount and payment method.");
+    setAdvanceError("Select a payment method and enter 0.01 to 9999999999.99 BDT with at most two decimal places.");
     return;
   }
 
@@ -3878,12 +3880,12 @@ setScreen("dashboard");
                 <input
                   value={advanceSearch}
                   onChange={(event) => setAdvanceSearch(event.target.value)}
-                  placeholder="Search by name or phone"
+                  placeholder="Search all customers by name or phone"
                 />
               </label>
 
               <div className="list-heading">
-                <span>Active advances</span>
+                <span>{advanceSearch.trim() ? "Matching customers" : "Active advances"}</span>
                 <small>{customersLoading || customersError ? "—" : filteredAdvanceCustomers.length} customers</small>
               </div>
               <div className="advance-customer-list">
@@ -3892,6 +3894,8 @@ setScreen("dashboard");
                     className="advance-customer-row"
                     key={entry.id}
                     onClick={() => {
+                      setShowAdvanceForm(false);
+                      setAdvanceError("");
                       setSelectedAdvanceCustomerId(entry.id);
                       setScreen("advance-detail");
                     }}
@@ -3920,8 +3924,8 @@ setScreen("dashboard");
                 {!customersLoading && !customersError && filteredAdvanceCustomers.length === 0 && (
                   <div className="empty-state">
                     <Icon name="wallet" />
-                    <b>No active advances</b>
-                    <p>No customers currently have unused advance balances.</p>
+                    <b>{advanceSearch.trim() ? "No matching customers" : "No active advances"}</b>
+                    <p>Search by name or phone to find an existing customer, including those with zero balance.</p>
                   </div>
                 )}
               </div>
@@ -3960,7 +3964,9 @@ setScreen("dashboard");
 <button
   type="button"
   className="primary-button"
+  disabled={savingAdvance || showAdvanceForm}
   onClick={() => {
+    setAdvanceError("");
     setShowAdvanceForm(true);
     setAdvanceAmount("");
     setAdvancePaymentMethod("");
