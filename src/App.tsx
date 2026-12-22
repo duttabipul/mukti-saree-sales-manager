@@ -877,6 +877,15 @@ export default function App() {
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | string | null>(null)
   const [dueSearch, setDueSearch] = useState("");
   const [duePayment, setDuePayment] = useState("");
+  
+const [showAdvanceForm, setShowAdvanceForm] = useState(false);
+const [advanceAmount, setAdvanceAmount] = useState("");
+const [advancePaymentMethod, setAdvancePaymentMethod] =
+  useState<PaymentMethod | "">("");
+  const [savingAdvance, setSavingAdvance] = useState(false);
+const [advanceError, setAdvanceError] = useState("");
+const advanceRequestId = useRef<string | null>(null);
+const lastAdvancePayload = useRef("");
   const [duePaymentMethod, setDuePaymentMethod] = useState<DuePaymentMethod | "">("");
   const [dueExcessOption, setDueExcessOption] = useState<"" | "return" | "advance">("");
   const [showPaymentForm, setShowPaymentForm] = useState(false);
@@ -1968,7 +1977,74 @@ if (openSession) {
       setSavingStock(false);
     }
   };
+  const handleSaveAdvance = async () => {
+  if (savingAdvance) return;
 
+  const amount = Number(advanceAmount);
+
+  if (
+    !selectedAdvanceCustomerId ||
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    !advancePaymentMethod
+  ) {
+    setAdvanceError("Enter a valid amount and payment method.");
+    return;
+  }
+
+  const payloadSignature = JSON.stringify({
+    customerId: selectedAdvanceCustomerId,
+    amount,
+    method: advancePaymentMethod,
+  });
+
+  if (
+    advanceRequestId.current &&
+    lastAdvancePayload.current !== payloadSignature
+  ) {
+    setAdvanceError(
+      "Previous payment is not confirmed. Verify it before changing payment details."
+    );
+    return;
+  }
+
+  if (!advanceRequestId.current) {
+    advanceRequestId.current = crypto.randomUUID();
+    lastAdvancePayload.current = payloadSignature;
+  }
+
+  setSavingAdvance(true);
+  setAdvanceError("");
+
+  try {
+    const { error } = await supabase.rpc(
+      "record_customer_advance",
+      {
+        p_customer_id: String(selectedAdvanceCustomerId),
+        p_amount: amount,
+        p_payment_method: advancePaymentMethod,
+        p_request_id: advanceRequestId.current,
+      }
+    );
+
+    if (error) throw error;
+
+    advanceRequestId.current = null;
+    lastAdvancePayload.current = "";
+
+    setAdvanceAmount("");
+    setAdvancePaymentMethod("");
+    setShowAdvanceForm(false);
+    setCustomersRefreshKey((key) => key + 1);
+  } catch (failure) {
+    console.error("Advance payment failed:", failure);
+    setAdvanceError(
+      "Advance payment was not confirmed. Verify the transaction before retrying."
+    );
+  } finally {
+    setSavingAdvance(false);
+  }
+};
   const employeeRemaining = (employee: Employee) =>
     Math.max(employee.salary + employee.overtime - employee.advance - employee.paid, 0);
 
@@ -3854,6 +3930,85 @@ setScreen("dashboard");
                   <strong>{money(selectedAdvanceCustomer.advance ?? 0)}</strong>
                 </div>
               </div>
+              
+
+<button
+  type="button"
+  className="primary-button"
+  onClick={() => {
+    setShowAdvanceForm(true);
+    setAdvanceAmount("");
+    setAdvancePaymentMethod("");
+  }}
+>
+  <Icon name="wallet" size={18} />
+  Record Advance
+</button>
+
+    
+{showAdvanceForm && (
+  <div className="payment-form">
+    <h3>Record advance payment</h3>
+
+    <label>
+      Advance amount (BDT)
+      <input
+        type="number"
+        min="0.01"
+        step="0.01"
+        value={advanceAmount}
+        disabled={savingAdvance}
+        onChange={(e) => setAdvanceAmount(e.target.value)}
+        placeholder="Enter amount"
+      />
+    </label>
+
+    <label>
+      Payment method
+      <select
+        value={advancePaymentMethod}
+        disabled={savingAdvance}
+        onChange={(e) =>
+          setAdvancePaymentMethod(e.target.value as PaymentMethod)
+        }
+      >
+        <option value="">Select payment method</option>
+        <option value="Cash">Cash</option>
+        <option value="Bank Transfer">Bank Transfer</option>
+        <option value="bKash">bKash</option>
+        <option value="Nagad">Nagad</option>
+      </select>
+    </label>
+
+    <button
+      type="button"
+      className="secondary-button"
+      onClick={() => setShowAdvanceForm(false)}
+      disabled={savingAdvance}
+    >
+      Cancel
+    </button>
+
+    {advanceError && (
+  <p role="alert">{advanceError}</p>
+)}
+
+<button
+  type="button"
+  className="primary-button"
+  onClick={handleSaveAdvance}
+  disabled={
+    savingAdvance ||
+    !Number.isFinite(Number(advanceAmount)) ||
+    Number(advanceAmount) <= 0 ||
+    !advancePaymentMethod ||
+    !selectedAdvanceCustomerId
+  }
+>
+  {savingAdvance ? "Saving..." : "Save Advance"}
+</button>
+  </div>
+)}
 
               <div className="history-heading advance-history-heading">
                 <h2>Advance transaction history</h2>
