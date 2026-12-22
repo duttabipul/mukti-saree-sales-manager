@@ -138,6 +138,7 @@ type DueCustomer = {
 
 type AdvanceTransaction = {
   id: number;
+  timestamp: number;
   date: string;
   amountAdded: number;
   amountUsed: number;
@@ -877,6 +878,15 @@ export default function App() {
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | string | null>(null)
   const [dueSearch, setDueSearch] = useState("");
   const [duePayment, setDuePayment] = useState("");
+  
+const [showAdvanceForm, setShowAdvanceForm] = useState(false);
+const [advanceAmount, setAdvanceAmount] = useState("");
+const [advancePaymentMethod, setAdvancePaymentMethod] =
+  useState<PaymentMethod | "">("");
+  const [savingAdvance, setSavingAdvance] = useState(false);
+const [advanceError, setAdvanceError] = useState("");
+const advanceRequestId = useRef<string | null>(null);
+const lastAdvancePayload = useRef("");
   const [duePaymentMethod, setDuePaymentMethod] = useState<DuePaymentMethod | "">("");
   const [dueExcessOption, setDueExcessOption] = useState<"" | "return" | "advance">("");
   const [showPaymentForm, setShowPaymentForm] = useState(false);
@@ -1003,6 +1013,7 @@ if (advanceLedger.error) {
 
     return {
       id: -(index + 1),
+      timestamp: new Date(event.created_at).getTime(),
       date: new Date(event.created_at).toLocaleDateString("en-GB", {
         timeZone: "Asia/Dhaka",
         day: "2-digit",
@@ -1011,8 +1022,12 @@ if (advanceLedger.error) {
       }),
       amountAdded: isUsed ? 0 : Math.max(amount, 0),
       amountUsed: isUsed ? Math.abs(amount) : Math.max(-amount, 0),
-      source: event.transaction_type.replaceAll("_", " "),
-      method: "Not recorded" as PaymentMethod,
+      source: event.transaction_type.replace(/_/g, " "),
+      method: (
+  (event.notes ?? "").match(
+    /^Advance received via (Cash|Bank Transfer|bKash|Nagad)$/
+  )?.[1] ?? "Not recorded"
+) as PaymentMethod,
       remainingBalance: Number(row.advance_balance ?? 0),
     };
   });
@@ -1034,17 +1049,20 @@ if (advanceLedger.error) {
             changeReturned: Number(event.change_returned),
             advanceCreated: Number(event.advance_created),
           })),
-          aadvanceHistory: [...databaseAdvanceHistory, ...payments
+          advanceHistory: [...databaseAdvanceHistory, ...payments
             .filter((event) => Number(event.advance_created) > 0)
             .map((event) => ({
               id: Number(event.id),
+              timestamp: new Date(event.created_at).getTime(),
               date: new Date(event.created_at).toLocaleDateString("en-GB", { timeZone: "Asia/Dhaka", day: "2-digit", month: "short", year: "numeric" }),
               amountAdded: Number(event.advance_created),
               amountUsed: 0,
               source: "Due payment overpayment",
               method: event.payment_method as PaymentMethod,
               remainingBalance: Number(event.advance_balance_after),
-            }))],
+            }))].sort(
+  (a, b) => b.timestamp - a.timestamp
+),
         };
       });
       setDueCustomers(mapped);
@@ -1331,8 +1349,8 @@ if (openSession) {
   const totalCustomerDue = dueCustomers.reduce((sum, entry) => sum + entry.due, 0);
   const totalCustomerAdvance = dueCustomers.reduce((sum, entry) => sum + (entry.advance ?? 0), 0);
   const advanceCustomers = dueCustomers.filter((entry) => (entry.advance ?? 0) > 0);
-  const filteredAdvanceCustomers = advanceCustomers.filter((entry) =>
-    `${entry.name} ${entry.phone}`.toLowerCase().includes(advanceSearch.toLowerCase()),
+  const filteredAdvanceCustomers = (advanceSearch.trim() ? dueCustomers : advanceCustomers).filter((entry) =>
+    `${entry.name} ${entry.phone}`.toLowerCase().includes(advanceSearch.trim().toLowerCase()),
   );
   const selectedAdvanceCustomer = dueCustomers.find(
     (entry) => entry.id === selectedAdvanceCustomerId,
@@ -1703,7 +1721,7 @@ if (openSession) {
     const saleDate = new Date().toISOString().slice(0, 10);
     setDate(saleDate);
     setInvoiceId(
-      `INV-${saleDate.slice(2).replaceAll("-", "")}-${String(sales.length + 1).padStart(3, "0")}`,
+      `INV-${saleDate.slice(2).replace(/-/g, "")}-${String(sales.length + 1).padStart(3, "0")}`,
     );
     setCustomer("");
     setSource("Store Sale");
@@ -1968,7 +1986,92 @@ if (openSession) {
       setSavingStock(false);
     }
   };
+  const handleSaveAdvance = async () => {
+  if (savingAdvance) return;
 
+  const amount = Number(advanceAmount);
+
+  if (
+    !selectedAdvanceCustomerId ||
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    amount > 9999999999.99 ||
+    !/^\d+(?:\.\d{1,2})?$/.test(advanceAmount.trim()) ||
+    !advancePaymentMethod
+  ) {
+    setAdvanceError("Select a payment method and enter 0.01 to 9999999999.99 BDT with at most two decimal places.");
+    return;
+  }
+
+  const payloadSignature = JSON.stringify({
+    customerId: selectedAdvanceCustomerId,
+    amount,
+    method: advancePaymentMethod,
+  });
+
+  if (
+    advanceRequestId.current &&
+    lastAdvancePayload.current !== payloadSignature
+  ) {
+    setAdvanceError(
+      "Previous payment is not confirmed. Verify it before changing payment details."
+    );
+    return;
+  }
+
+  if (!advanceRequestId.current) {
+    advanceRequestId.current = crypto.randomUUID();
+    lastAdvancePayload.current = payloadSignature;
+  }
+
+  setSavingAdvance(true);
+  setAdvanceError("");
+
+  try {
+    const { data, error } = await supabase.rpc(
+      "record_customer_advance",
+      {
+        p_customer_id: String(selectedAdvanceCustomerId),
+        p_amount: amount,
+        p_payment_method: advancePaymentMethod,
+        p_request_id: advanceRequestId.current,
+      }
+    );
+
+    if (error) throw error;
+    const result = data as Record<string, unknown> | null;
+
+if (
+  !result ||
+  typeof result.id !== "string" ||
+  !result.id.trim() ||
+  result.customer_id !== String(selectedAdvanceCustomerId) ||
+  typeof result.amount !== "number" ||
+  result.amount !== amount ||
+  typeof result.duplicate !== "boolean" ||
+  (
+    !result.duplicate &&
+    result.payment_method !== advancePaymentMethod
+  )
+) {
+  throw new Error("Invalid advance payment response.");
+}
+    advanceRequestId.current = null;
+    lastAdvancePayload.current = "";
+
+    setAdvanceAmount("");
+    setAdvancePaymentMethod("");
+    setShowAdvanceForm(false);
+    setCustomersRefreshKey((key) => key + 1);
+  } catch (failure) {
+    console.error("Advance payment failed:", failure);
+    setAdvanceError(
+      "Advance payment was not confirmed. Verify the transaction before retrying."
+    );
+  } finally {
+    setSavingAdvance(false);
+  }
+};
   const employeeRemaining = (employee: Employee) =>
     Math.max(employee.salary + employee.overtime - employee.advance - employee.paid, 0);
 
@@ -3777,12 +3880,12 @@ setScreen("dashboard");
                 <input
                   value={advanceSearch}
                   onChange={(event) => setAdvanceSearch(event.target.value)}
-                  placeholder="Search by name or phone"
+                  placeholder="Search all customers by name or phone"
                 />
               </label>
 
               <div className="list-heading">
-                <span>Active advances</span>
+                <span>{advanceSearch.trim() ? "Matching customers" : "Active advances"}</span>
                 <small>{customersLoading || customersError ? "—" : filteredAdvanceCustomers.length} customers</small>
               </div>
               <div className="advance-customer-list">
@@ -3791,6 +3894,8 @@ setScreen("dashboard");
                     className="advance-customer-row"
                     key={entry.id}
                     onClick={() => {
+                      setShowAdvanceForm(false);
+                      setAdvanceError("");
                       setSelectedAdvanceCustomerId(entry.id);
                       setScreen("advance-detail");
                     }}
@@ -3819,8 +3924,8 @@ setScreen("dashboard");
                 {!customersLoading && !customersError && filteredAdvanceCustomers.length === 0 && (
                   <div className="empty-state">
                     <Icon name="wallet" />
-                    <b>No active advances</b>
-                    <p>No customers currently have unused advance balances.</p>
+                    <b>{advanceSearch.trim() ? "No matching customers" : "No active advances"}</b>
+                    <p>Search by name or phone to find an existing customer, including those with zero balance.</p>
                   </div>
                 )}
               </div>
@@ -3854,6 +3959,87 @@ setScreen("dashboard");
                   <strong>{money(selectedAdvanceCustomer.advance ?? 0)}</strong>
                 </div>
               </div>
+              
+
+<button
+  type="button"
+  className="primary-button"
+  disabled={savingAdvance || showAdvanceForm}
+  onClick={() => {
+    setAdvanceError("");
+    setShowAdvanceForm(true);
+    setAdvanceAmount("");
+    setAdvancePaymentMethod("");
+  }}
+>
+  <Icon name="wallet" size={18} />
+  Record Advance
+</button>
+
+    
+{showAdvanceForm && (
+  <div className="payment-form">
+    <h3>Record advance payment</h3>
+
+    <label>
+      Advance amount (BDT)
+      <input
+        type="number"
+        min="0.01"
+        step="0.01"
+        value={advanceAmount}
+        disabled={savingAdvance}
+        onChange={(e) => setAdvanceAmount(e.target.value)}
+        placeholder="Enter amount"
+      />
+    </label>
+
+    <label>
+      Payment method
+      <select
+        value={advancePaymentMethod}
+        disabled={savingAdvance}
+        onChange={(e) =>
+          setAdvancePaymentMethod(e.target.value as PaymentMethod)
+        }
+      >
+        <option value="">Select payment method</option>
+        <option value="Cash">Cash</option>
+        <option value="Bank Transfer">Bank Transfer</option>
+        <option value="bKash">bKash</option>
+        <option value="Nagad">Nagad</option>
+      </select>
+    </label>
+
+    <button
+      type="button"
+      className="secondary-button"
+      onClick={() => setShowAdvanceForm(false)}
+      disabled={savingAdvance}
+    >
+      Cancel
+    </button>
+
+    {advanceError && (
+  <p role="alert">{advanceError}</p>
+)}
+
+<button
+  type="button"
+  className="primary-button"
+  onClick={handleSaveAdvance}
+  disabled={
+    savingAdvance ||
+    !Number.isFinite(Number(advanceAmount)) ||
+    Number(advanceAmount) <= 0 ||
+    !advancePaymentMethod ||
+    !selectedAdvanceCustomerId
+  }
+>
+  {savingAdvance ? "Saving..." : "Save Advance"}
+</button>
+  </div>
+)}
 
               <div className="history-heading advance-history-heading">
                 <h2>Advance transaction history</h2>
