@@ -1527,9 +1527,10 @@ if (openSession) {
   });
 
   if (error) {
-    setPasswordError("Incorrect password");
-    return;
-  }
+  console.error("Owner authentication failed:", error);
+  setPasswordError(error.message);
+  return;
+}
 
   if (protectedTarget === "owner-mode") {
     setAccessMode("Owner");
