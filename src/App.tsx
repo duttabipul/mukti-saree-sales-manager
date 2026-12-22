@@ -138,6 +138,7 @@ type DueCustomer = {
 
 type AdvanceTransaction = {
   id: number;
+  timestamp: number;
   date: string;
   amountAdded: number;
   amountUsed: number;
@@ -1012,6 +1013,7 @@ if (advanceLedger.error) {
 
     return {
       id: -(index + 1),
+      timestamp: new Date(event.created_at).getTime(),
       date: new Date(event.created_at).toLocaleDateString("en-GB", {
         timeZone: "Asia/Dhaka",
         day: "2-digit",
@@ -1021,7 +1023,11 @@ if (advanceLedger.error) {
       amountAdded: isUsed ? 0 : Math.max(amount, 0),
       amountUsed: isUsed ? Math.abs(amount) : Math.max(-amount, 0),
       source: event.transaction_type.replaceAll("_", " "),
-      method: "Not recorded" as PaymentMethod,
+      method: (
+  (event.notes ?? "").match(
+    /^Advance received via (Cash|Bank Transfer|bKash|Nagad)$/
+  )?.[1] ?? "Not recorded"
+) as PaymentMethod,
       remainingBalance: Number(row.advance_balance ?? 0),
     };
   });
@@ -1043,17 +1049,20 @@ if (advanceLedger.error) {
             changeReturned: Number(event.change_returned),
             advanceCreated: Number(event.advance_created),
           })),
-          aadvanceHistory: [...databaseAdvanceHistory, ...payments
+          advanceHistory: [...databaseAdvanceHistory, ...payments
             .filter((event) => Number(event.advance_created) > 0)
             .map((event) => ({
               id: Number(event.id),
+              timestamp: new Date(event.created_at).getTime(),
               date: new Date(event.created_at).toLocaleDateString("en-GB", { timeZone: "Asia/Dhaka", day: "2-digit", month: "short", year: "numeric" }),
               amountAdded: Number(event.advance_created),
               amountUsed: 0,
               source: "Due payment overpayment",
               method: event.payment_method as PaymentMethod,
               remainingBalance: Number(event.advance_balance_after),
-            }))],
+            }))].sort(
+  (a, b) => b.timestamp - a.timestamp
+),
         };
       });
       setDueCustomers(mapped);
@@ -2017,7 +2026,7 @@ if (openSession) {
   setAdvanceError("");
 
   try {
-    const { error } = await supabase.rpc(
+    const { data, error } = await supabase.rpc(
       "record_customer_advance",
       {
         p_customer_id: String(selectedAdvanceCustomerId),
@@ -2028,7 +2037,23 @@ if (openSession) {
     );
 
     if (error) throw error;
+    const result = data as Record<string, unknown> | null;
 
+if (
+  !result ||
+  typeof result.id !== "string" ||
+  !result.id.trim() ||
+  result.customer_id !== String(selectedAdvanceCustomerId) ||
+  typeof result.amount !== "number" ||
+  result.amount !== amount ||
+  typeof result.duplicate !== "boolean" ||
+  (
+    !result.duplicate &&
+    result.payment_method !== advancePaymentMethod
+  )
+) {
+  throw new Error("Invalid advance payment response.");
+}
     advanceRequestId.current = null;
     lastAdvancePayload.current = "";
 
