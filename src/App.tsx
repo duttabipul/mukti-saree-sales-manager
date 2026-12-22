@@ -975,10 +975,47 @@ export default function App() {
         setCustomersLoading(false);
         return;
       }
+      const advanceLedger = await supabase
+  .from("customer_advances")
+  .select("id, customer_id, amount, transaction_type, notes, created_at")
+  .order("created_at", { ascending: false });
+
+if (!active || request !== requestId) return;
+
+if (advanceLedger.error) {
+  console.error(
+    "Customer advance history loading failed:",
+    advanceLedger.error
+  );
+}
 
       const events = ledger.data ?? [];
+      const advanceEvents = advanceLedger.data ?? [];
       const mapped: DueCustomer[] = (data ?? []).map((row) => {
         const payments = events.filter((event) => event.customer_id === row.id);
+        const customerAdvanceEvents = advanceEvents.filter(
+  (event) => event.customer_id === row.id
+);
+        const databaseAdvanceHistory: AdvanceTransaction[] =
+  customerAdvanceEvents.map((event, index) => {
+    const amount = Number(event.amount ?? 0);
+    const isUsed = event.transaction_type === "advance_used";
+
+    return {
+      id: -(index + 1),
+      date: new Date(event.created_at).toLocaleDateString("en-GB", {
+        timeZone: "Asia/Dhaka",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+      }),
+      amountAdded: isUsed ? 0 : Math.max(amount, 0),
+      amountUsed: isUsed ? Math.abs(amount) : Math.max(-amount, 0),
+      source: event.transaction_type.replaceAll("_", " "),
+      method: "Not recorded" as PaymentMethod,
+      remainingBalance: Number(row.advance_balance ?? 0),
+    };
+  });
         return {
           id: row.id,
           name: row.full_name,
@@ -997,7 +1034,7 @@ export default function App() {
             changeReturned: Number(event.change_returned),
             advanceCreated: Number(event.advance_created),
           })),
-          advanceHistory: payments
+          aadvanceHistory: [...databaseAdvanceHistory, ...payments
             .filter((event) => Number(event.advance_created) > 0)
             .map((event) => ({
               id: Number(event.id),
@@ -1007,7 +1044,7 @@ export default function App() {
               source: "Due payment overpayment",
               method: event.payment_method as PaymentMethod,
               remainingBalance: Number(event.advance_balance_after),
-            })),
+            }))],
         };
       });
       setDueCustomers(mapped);
@@ -3866,9 +3903,15 @@ setScreen("dashboard");
                         <b>{money(transaction.amountUsed)}</b>
                       </div>
                       <div className="advance-history-balance">
-                        <span>Remaining advance</span>
-                        <b>{money(transaction.remainingBalance)}</b>
-                      </div>
+  <span>
+    {transaction.id < 0
+      ? "Historical balance unavailable"
+      : "Remaining advance"}
+  </span>
+  {transaction.id >= 0 && (
+    <b>{money(transaction.remainingBalance)}</b>
+  )}
+</div>
                     </div>
                   </article>
                 ))}
